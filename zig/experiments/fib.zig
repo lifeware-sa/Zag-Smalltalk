@@ -35,6 +35,15 @@ fn fibCheck(n: u32) u64 {
     return b;
 }
 
+// Reference value for fibBenchInteger: the call count that `benchFib` returns.
+// Written recursively to mirror the Smalltalk exactly rather than using the
+// closed form, so a divergence in the threaded code cannot be masked by a
+// clever-but-different check. n=40 must give 331160281 (the suite's checksum).
+fn benchFibCheck(n: u32) u64 {
+    if (n < 2) return 1;
+    return benchFibCheck(n - 1) + benchFibCheck(n - 2) + 1;
+}
+
 const Info = struct {
     mean: usize = 0,
     name: []const u8 = "",
@@ -249,6 +258,92 @@ const fibIntegerBr = struct {
             return @as(u64, @bitCast(result)) + proof;
         }
         std.log.err("fib object: {f}\n", .{obj});
+        unreachable;
+    }
+};
+
+// Port of Squeak/Pharo `Integer>>benchFib`, the send-heavy half of
+// `tinyBenchmarks`, as used by the vm-benchmark suite's `fib` row:
+//
+//     benchFib
+//         ^self < 2 ifTrue: [ 1 ]
+//                   ifFalse: [ (self - 1) benchFib + (self - 2) benchFib + 1 ]
+//
+// This is NOT the same workload as the `fibonacci` benchmarks above. It returns
+// the CALL COUNT rather than the Fibonacci number (331160281 for n=40, against
+// 165580141), because of the `+ 1` on every recursion and the `< 2 -> 1` base
+// case. It exists so Zag can be compared against the other VMs in that suite,
+// whose checksum contract requires exactly this value.
+//
+// `self < 2` is expressed as `self <= 1` so the existing SmallInteger_leq
+// primitive can be reused.
+const fibBenchInteger = struct {
+    const exclude: []const Encoding = &[_]Encoding{.onlyFloat};
+    var info = Info{ .name = "BenchFib" };
+    const self = zag.Context.makeVariable(0, 1, .Parameter, &.{});
+    const leq = tf.SmallInteger_leq;
+    const plus = tf.SmallInteger_add;
+    const minus = tf.SmallInteger_sub;
+    const classes = object.PackedObject.classes;
+    const signature = zag.symbol.signature;
+    const nullMethod = zag.dispatch.nullMethod;
+    var fib align(codeAlignment) =
+        compileMethod(Sym.fibonacci, 0, .SmallInteger, .{
+            tf.push,        self,
+            tf.pushLiteral, "1const",
+            leq,            tf.fail,
+            tf.fail,        tf.branchFalse,
+            "false",        tf.pushLiteral,
+            "1const",       tf.returnTop,
+            ":false",       tf.push,
+            self,           tf.pushLiteral,
+            "1const",       minus,
+            tf.fail,        tf.fail,
+            tf.send,        signature(.fibonacci),
+            &nullMethod,    tf.push,
+            self,           tf.pushLiteral,
+            "2const",       minus,
+            tf.fail,        tf.fail,
+            tf.send,        signature(.fibonacci),
+            &nullMethod,    plus,
+            tf.fail,        tf.fail,
+            tf.pushLiteral, "1const",
+            plus,           tf.fail,
+            tf.fail,        tf.returnTop,
+        });
+    var exe: MainExecutor = undefined;
+    var zero_: Object.StaticObject = undefined;
+    var one_: Object.StaticObject = undefined;
+    var two_: Object.StaticObject = undefined;
+    fn init(fibN: u32) void {
+        exe = MainExecutor.new();
+        const zero = zero_.init(0);
+        const one = one_.init(1);
+        const two = two_.init(2);
+        fib.resolve(&[_]Object{ zero, one, two }) catch @panic("Failed to resolve");
+        fib.initExecute();
+        zag.dispatch.addMethod(@ptrCast(&fib));
+        if (zag.config.show_trace) {
+            std.debug.print("\n", .{});
+            fib.dump();
+        } else {
+            const threaded = runIt(fibN, 0);
+            const native = benchFibCheck(fibN);
+            if (threaded != native) {
+                std.log.err("threaded={}, native={}\n", .{ threaded, native });
+                @panic("mismatch BenchFib");
+            }
+            // Report the value so it can be checked against the vm-benchmark
+            // suite's checksum contract by eye, not just asserted internally.
+            std.debug.print("(checksum {d}) ", .{threaded});
+        }
+    }
+    fn runIt(fibN: u32, proof: usize) usize {
+        const obj = exe.sendTo(Sym.fibonacci.asObject(), exe.object(fibN)) catch unreachable;
+        if (obj.nativeI()) |result| {
+            return @as(u64, @bitCast(result)) + proof;
+        }
+        std.log.err("benchFib object: {f}\n", .{obj});
         unreachable;
     }
 };
@@ -563,7 +658,7 @@ pub fn timing(args: []const []const u8, nRuns: usize, fibN: u32, default: bool) 
             print("                Median   Mean   StdDev  SD/Mean GeomMean({} run{s}, {} warmup{s})\n", .{ stat.runs, if (stat.runs != 1) "s" else "", stat.warmups, if (stat.warmups != 1) "s" else "" });
         } else {
             var anyRun = false;
-            inline for (&.{ fibNative, fibNativeFloat, fibInteger, fibInteger0, fibIntegerBr, fibFloat, fibIntegerClosure, fibFloatClosure }) |benchmark| {
+            inline for (&.{ fibNative, fibNativeFloat, fibInteger, fibInteger0, fibIntegerBr, fibBenchInteger, fibFloat, fibIntegerClosure, fibFloatClosure }) |benchmark| {
                 if (includeFor(benchmark) and std.mem.eql(u8, name(arg), benchmark.info.name)) {
                     anyRun = true;
                     print("{s:>14} ", .{benchmark.info.name});
